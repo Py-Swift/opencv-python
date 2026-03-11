@@ -73,6 +73,11 @@ def main():
     # https://stackoverflow.com/questions/1405913/python-32bit-or-64bit-mode
     is64 = sys.maxsize > 2 ** 32
 
+    # Detect iOS cross-compilation (cibuildwheel sets up a cross-venv
+    # where sysconfig reports the iOS target platform)
+    target_platform = sysconfig.get_platform()
+    is_ios = "ios" in target_platform
+
     package_name = "opencv-python"
 
     if build_contrib and not build_headless:
@@ -154,11 +159,16 @@ def main():
     # Raw paths relative to sourcetree root.
     files_outside_package_dir = {"cv2": ["LICENSE.txt", "LICENSE-3RD-PARTY.txt"]}
 
-    ci_cmake_generator = (
-        ["-G", "Visual Studio 17 2022"]
-        if os.name == "nt"
-        else ["-G", "Unix Makefiles"]
-    )
+    if is_ios:
+        import shutil as _shutil
+        _ninja_path = _shutil.which("ninja")
+        ci_cmake_generator = ["-G", "Ninja"]
+        if _ninja_path:
+            ci_cmake_generator += ["-DCMAKE_MAKE_PROGRAM=%s" % _ninja_path]
+    elif os.name == "nt":
+        ci_cmake_generator = ["-G", "Visual Studio 17 2022"]
+    else:
+        ci_cmake_generator = ["-G", "Unix Makefiles"]
 
     cmake_args = (
         (ci_cmake_generator if is_CI_build else [])
@@ -206,6 +216,112 @@ def main():
             else []
         )
     )
+
+    # iOS cross-compilation: set CMake toolchain flags and disable
+    # desktop/platform-specific features that are unavailable on iOS
+    if is_ios:
+        # sysconfig.get_platform() format: "ios-<ver>-<arch>-<sdk>"
+        # e.g. "ios-13.0-arm64-iphoneos" or "ios-16.0-arm64-iphonesimulator"
+        ios_parts = target_platform.split("-")
+        ios_ver = ios_parts[1] if len(ios_parts) >= 2 else "13.0"
+        ios_arch = ios_parts[2] if len(ios_parts) >= 3 else "arm64"
+        ios_sdk = "iphonesimulator" if "simulator" in target_platform else "iphoneos"
+        cmake_args += [
+            "-DCMAKE_SYSTEM_NAME=iOS",
+            "-DCMAKE_OSX_ARCHITECTURES=%s" % ios_arch,
+            "-DCMAKE_OSX_SYSROOT=%s" % ios_sdk,
+            "-DCMAKE_OSX_DEPLOYMENT_TARGET=%s" % ios_ver,
+            # Disable desktop GUI / video backends not available on iOS
+            "-DBUILD_opencv_highgui=OFF",
+            "-DWITH_FFMPEG=OFF",
+            "-DWITH_AVFOUNDATION=OFF",
+            "-DWITH_CAP_IOS=OFF",
+            "-DWITH_V4L=OFF",
+            "-DWITH_GSTREAMER=OFF",
+            "-DWITH_1394=OFF",
+            "-DWITH_OPENEXR=OFF",
+            "-DBUILD_OPENEXR=OFF",
+            # Disable optional modules that pull in desktop frameworks
+            "-DBUILD_opencv_videoio=OFF",
+            "-DBUILD_opencv_video=OFF",
+            "-DBUILD_opencv_stitching=OFF",
+            "-DBUILD_opencv_dnn=OFF",
+            "-DBUILD_PROTOBUF=OFF",
+            "-DWITH_PROTOBUF=OFF",
+            # Tests / apps / samples
+            "-DBUILD_TESTS=OFF",
+            "-DBUILD_PERF_TESTS=OFF",
+            "-DBUILD_opencv_apps=OFF",
+            "-DBUILD_EXAMPLES=OFF",
+            "-DBUILD_opencv_java=OFF",
+        ]
+
+        # Force-include a MacTypes.h shim that omits Ptr/Size/Point/Rect typedefs
+        # to prevent ambiguity with cv:: types in the Python bindings (which use
+        # "using namespace cv;").
+        ios_shim = os.path.abspath("patches/ios_mactypes_shim.h")
+        dlpack_inc = os.path.abspath("opencv/3rdparty/dlpack/include")
+        cmake_args += [
+            '-DCMAKE_C_FLAGS=-include "%s"' % ios_shim,
+            '-DCMAKE_CXX_FLAGS=-include "%s" -I"%s"' % (ios_shim, dlpack_inc),
+        ]
+
+        # Fix Python library path for iOS cross-compilation.
+        ios_python_lib = ""
+        py_libdir = sysconfig.get_config_var("LIBDIR") or ""
+        py_ldlib = sysconfig.get_config_var("LDLIBRARY") or ""
+        if py_libdir and py_ldlib:
+            ios_python_lib = os.path.join(py_libdir, py_ldlib)
+        if not ios_python_lib or not os.path.exists(ios_python_lib):
+            framework_base = os.path.dirname(os.path.dirname(python_include_dir))
+            candidate = os.path.join(framework_base, "Python.framework", "Python")
+            if os.path.exists(candidate):
+                ios_python_lib = candidate
+        if ios_python_lib:
+            cmake_args = [a for a in cmake_args if not a.startswith("-DPYTHON3_LIBRARY=")]
+            cmake_args.append("-DPYTHON3_LIBRARY=%s" % ios_python_lib.replace("\\", "/"))
+
+        # OpenCV's CMake skips Python/numpy detection when CMAKE_SYSTEM_NAME=iOS.
+        # We must explicitly set the variables.
+        cmake_args.append("-DPYTHON3_INCLUDE_PATH=%s" % python_include_dir)
+        cmake_args += [
+            "-DPYTHON3_VERSION_STRING=%d.%d" % (sys.version_info.major, sys.version_info.minor),
+            "-DPYTHON3_VERSION_MAJOR=%d" % sys.version_info.major,
+            "-DPYTHON3_VERSION_MINOR=%d" % sys.version_info.minor,
+            "-DPYTHON3INTERP_FOUND=ON",
+            "-DPYTHON_DEFAULT_AVAILABLE=TRUE",
+            "-DPYTHON_DEFAULT_VERSION=%d.%d.%d" % (sys.version_info.major, sys.version_info.minor, sys.version_info.micro),
+        ]
+
+        # Try multiple approaches to find numpy include dir
+        numpy_inc = ""
+        try:
+            import numpy
+            numpy_inc = numpy.get_include()
+        except ImportError:
+            pass
+        if not numpy_inc:
+            try:
+                numpy_inc = subprocess.check_output(
+                    [sys.executable, "-c", "import numpy; print(numpy.get_include())"],
+                    stderr=subprocess.DEVNULL
+                ).decode().strip()
+            except Exception:
+                pass
+        if not numpy_inc:
+            site_pkgs = os.path.join(os.path.dirname(os.path.dirname(sys.executable)),
+                                     "lib", "python%s" % python_version, "site-packages")
+            candidate = os.path.join(site_pkgs, "numpy", "core", "include")
+            if os.path.isdir(candidate):
+                numpy_inc = candidate
+            else:
+                candidate = os.path.join(site_pkgs, "numpy", "_core", "include")
+                if os.path.isdir(candidate):
+                    numpy_inc = candidate
+        if numpy_inc:
+            cmake_args.append("-DPYTHON3_NUMPY_INCLUDE_DIRS=%s" % numpy_inc.replace("\\", "/"))
+        else:
+            print("WARNING: Could not find numpy include directory for iOS build")
 
     if build_headless:
         # it seems that cocoa cannot be disabled so on macOS the package is not truly headless
